@@ -179,7 +179,27 @@ async function speak(text, lang){
 }
 
 /* ---- Dịch ---- */
+async function translateAI(text, from, to){
+  const names = { 'vi':'Vietnamese', 'zh-CN':'Simplified Chinese' };
+  const r = await fetch('https://api.openai.com/v1/chat/completions', {
+    method:'POST',
+    headers:{ 'Authorization':'Bearer ' + getKey(), 'Content-Type':'application/json' },
+    body: JSON.stringify({
+      model:'gpt-4o-mini', temperature:0.2, response_format:{ type:'json_object' },
+      messages:[
+        { role:'system', content:'You are a professional live interpreter between Vietnamese and Chinese. Translate the user\'s spoken sentence from ' + names[from] + ' to ' + names[to] + ' naturally and faithfully, as people really speak. The input comes from speech recognition and may contain small mistakes; infer the intended meaning (names, numbers, accounting/business terms). Do not add or omit information. Reply ONLY with JSON: {"translation": "...", "pinyin": "..."} where pinyin (with tone marks) is filled only when the target is Chinese, otherwise an empty string.' },
+        { role:'user', content:text }
+      ]
+    })
+  });
+  if (!r.ok) throw new Error('chat ' + r.status);
+  const d = await r.json();
+  const o = JSON.parse(d.choices[0].message.content);
+  if (!o.translation) throw new Error('empty');
+  return { text: o.translation, pinyin: to.startsWith('zh') ? (o.pinyin || '') : '' };
+}
 async function translate(text, from, to){
+  if (getKey()){ try{ return await translateAI(text, from, to); }catch(e){ /* lỗi → dùng Google Translate */ } }
   try{
     const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dt=rm&sl=' + from + '&tl=' + to + '&q=' + encodeURIComponent(text);
     const r = await fetch(url); if(!r.ok) throw 0;
@@ -223,13 +243,21 @@ async function handle(text, srcKey){
 
 /* ---- Nhận giọng nói: Whisper tự nhận Việt/Trung ---- */
 const HALLU = /thanks for watching|thank you for watching|subscribe|cảm ơn các bạn|hẹn gặp lại|đăng ký kênh|字幕|订阅|点赞|谢谢观看|请不吝|amara\.org/i;
-async function transcribe(wav){
+// Bước 1 (lang trống): whisper-1 chỉ để đoán ngôn ngữ. Bước 2 (lang = 'vi'|'zh'): gpt-4o-transcribe ép đúng ngôn ngữ cho chính xác.
+async function transcribe(wav, lang){
   const fd = new FormData();
   fd.append('file', new File([wav], 'speech.wav', { type:'audio/wav' }));
-  fd.append('model', 'whisper-1');
-  fd.append('response_format', 'verbose_json');
-  fd.append('temperature', '0');
-  fd.append('prompt', 'Xin chào, tôi nói tiếng Việt. 你好，我说中文，请用简体中文。');
+  if (lang){
+    fd.append('model', 'gpt-4o-transcribe');
+    fd.append('language', lang === 'zh' ? 'zh' : 'vi');
+    fd.append('response_format', 'json');
+    if (lang === 'zh') fd.append('prompt', '以下是普通话的句子，请使用简体中文。');
+    else fd.append('prompt', 'Đây là một câu nói tiếng Việt có dấu đầy đủ.');
+  } else {
+    fd.append('model', 'whisper-1');
+    fd.append('response_format', 'verbose_json');
+    fd.append('temperature', '0');
+  }
   const r = await fetch('https://api.openai.com/v1/audio/transcriptions', {
     method:'POST', headers:{ 'Authorization':'Bearer ' + getKey() }, body: fd
   });
@@ -282,7 +310,7 @@ function onFrame(frame){
   const dur = frame.length / ctx.sampleRate * 1000;
   let sum = 0; for (let i = 0; i < frame.length; i++) sum += frame[i]*frame[i];
   const rms = Math.sqrt(sum / frame.length);
-  const thr = Math.max(0.02, noise * 3.5);
+  const thr = Math.max(0.012, noise * 3);
   if (!speaking){
     if (rms > thr){
       speaking = true; buf = preroll.slice(); buf.push(frame);
@@ -290,12 +318,12 @@ function onFrame(frame){
       setStatus('🎧 Đang thu…');
     } else {
       noise = noise*0.95 + rms*0.05;
-      preroll.push(frame); if (preroll.length > 5) preroll.shift();
+      preroll.push(frame); if (preroll.length > 8) preroll.shift();
     }
   } else {
     buf.push(frame); total += dur;
     if (rms > thr){ voiced += dur; silence = 0; } else silence += dur;
-    if (silence >= 900 || total >= 20000) finishUtterance();
+    if (silence >= 1300 || total >= 25000) finishUtterance();
   }
 }
 
@@ -306,13 +334,23 @@ async function finishUtterance(){
   busy = true; setLive(false);
   try{
     setStatus('Đang nhận giọng…');
-    const j = await transcribe(toWav16k(samples, ctx.sampleRate));
-    const text = (j.text || '').trim();
+    const wav = toWav16k(samples, ctx.sampleRate);
+    const j1 = await transcribe(wav);
+    let text = (j1.text || '').trim();
     if (!text || HALLU.test(text)){ /* bỏ qua nhiễu */ }
     else {
-      const k = detectLang(text, (j.language || '').toLowerCase());
-      if (!k) setStatus('Không nhận ra tiếng Việt/Trung – thử nói lại', true);
-      else { await handle(text, k); }
+      let k = detectLang(text, (j1.language || '').toLowerCase());
+      if (!k) setStatus('Không nhận ra tiếng Việt/Trung (nghe được: ' + text.slice(0,40) + ') – thử nói lại', true);
+      else {
+        setStatus('Đang nhận giọng chính xác…');
+        try{
+          const j2 = await transcribe(wav, k);
+          const t2 = (j2.text || '').trim();
+          if (t2) text = t2;
+        }catch(e){ if (e.status === 401 || e.status === 429) throw e; /* lỗi khác → dùng kết quả bước 1 */ }
+        if (/[一-鿿]/.test(text)) k = 'zh';
+        if (!HALLU.test(text)) await handle(text, k);
+      }
     }
   }catch(e){
     if (e.status === 401){ setStatus('Key không đúng – kiểm tra lại ở nút ⚙ Key', true); stop(); busy = false; return; }
