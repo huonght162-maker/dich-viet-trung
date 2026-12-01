@@ -332,6 +332,7 @@ async function finishUtterance(){
   const samples = concat(buf); buf = []; preroll = [];
   if (voiced < 350){ setStatus('🎙 Đang nghe… nói tiếng Việt hoặc tiếng Trung'); return; }
   busy = true; setLive(false);
+  releaseMic();
   try{
     setStatus('Đang nhận giọng…');
     const wav = toWav16k(samples, ctx.sampleRate);
@@ -358,10 +359,27 @@ async function finishUtterance(){
     setStatus('Lỗi nhận giọng: ' + (e.message || 'mạng') , true);
     await sleep(800);
   }
+  if (running){
+    try{ await acquireMic(); }
+    catch(e){ setStatus('Không mở lại được micro – bấm Bắt đầu lần nữa', true); busy = false; stop(); return; }
+  }
   busy = false;
   if (running){ preroll = []; setLive(true); setStatus('🎙 Đang nghe… nói tiếng Việt hoặc tiếng Trung'); }
 }
 
+// Khi micro đang mở, điện thoại (nhất là iPhone) hạ nhỏ tiếng loa -> tắt micro lúc dịch/đọc, mở lại sau.
+function releaseMic(){
+  try{ if (srcNode) srcNode.disconnect(); }catch(e){}
+  try{ if (stream) stream.getTracks().forEach(t => t.stop()); }catch(e){}
+  srcNode = stream = null;
+}
+async function acquireMic(){
+  if (!ctx) return;
+  try{ await ctx.resume(); }catch(e){}
+  stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true } });
+  srcNode = ctx.createMediaStreamSource(stream);
+  srcNode.connect(proc);
+}
 async function start(){
   if (!getKey()){ $('#panel').classList.add('open'); keyState(); setStatus('Hãy nhập OpenAI key trước', true); return; }
   if (!navigator.mediaDevices?.getUserMedia){ setStatus('Trình duyệt không hỗ trợ micro (cần HTTPS, Chrome/Safari mới)', true); return; }
